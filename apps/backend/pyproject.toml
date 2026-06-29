@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bank-analyzer-backend"
+version = "0.1.0"
+description = "Backend for the Bank Statement Analyzer"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115.0",
+  "alembic>=1.16.0",
+  "pydantic-settings>=2.7.0",
+  "pypdf>=6.0.0",
+  "python-multipart>=0.0.20",
+  "sqlalchemy>=2.0.0",
+  "uvicorn[standard]>=0.34.0"
+]
+
+[project.optional-dependencies]
+dev = [
+  "httpx>=0.28.0",
+  "mypy>=1.14.0",
+  "pytest>=8.3.0",
+  "reportlab>=4.2.0",
+  "ruff>=0.8.0"
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["apps/backend/src"]
