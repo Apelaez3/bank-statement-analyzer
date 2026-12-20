@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 
 import { App } from "./App";
@@ -20,6 +26,100 @@ it("renders the application shell", () => {
     screen.getByRole("heading", { name: "Upload statements" }),
   ).toBeInTheDocument();
   expect(screen.getByText(/Files are processed locally/i)).toBeInTheDocument();
+});
+
+it("imports every usable PDF in a batch and reports each file's result", async () => {
+  const files = [
+    {
+      original_filename: "first.pdf",
+      uploaded_file_id: "first",
+      status: "accepted",
+    },
+    {
+      original_filename: "unreadable.pdf",
+      uploaded_file_id: "unreadable",
+      status: "accepted",
+    },
+    {
+      original_filename: "retry.pdf",
+      uploaded_file_id: "retry",
+      status: "duplicate",
+    },
+    {
+      original_filename: "repeat.pdf",
+      uploaded_file_id: "retry",
+      status: "duplicate",
+    },
+  ];
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/categories")
+        return Promise.resolve(Response.json([]));
+      if (url.pathname === "/uploads")
+        return Promise.resolve(Response.json({ files }));
+      if (url.pathname === "/uploads/unreadable/inspection") {
+        return Promise.reject(new Error("Connection interrupted"));
+      }
+      if (url.pathname.endsWith("/inspection")) {
+        return Promise.resolve(
+          Response.json({ selectable_text: true, page_count: 1 }),
+        );
+      }
+      if (url.pathname.endsWith("/preview")) {
+        return Promise.resolve(
+          Response.json({
+            transaction_count: 3,
+            review_count: 0,
+            transactions: [],
+          }),
+        );
+      }
+      if (url.pathname.endsWith("/commit")) {
+        return Promise.resolve(Response.json({ committed_count: 3 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    });
+
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("PDF files"), {
+    target: {
+      files: files.map((file) => new File([], file.original_filename)),
+    },
+  });
+  const uploadPanel = screen.getByRole("region", { name: "Upload statements" });
+  fireEvent.click(within(uploadPanel).getByRole("button", { name: "Upload" }));
+
+  expect(
+    await screen.findByText(/Batch complete · 2 of 4/),
+  ).toBeInTheDocument();
+  expect(
+    screen.getAllByText("3 transactions available in Review"),
+  ).toHaveLength(2);
+  expect(screen.getByText("Could not inspect this PDF")).toBeInTheDocument();
+  expect(screen.getByText("Repeated file in this batch")).toBeInTheDocument();
+  expect(
+    fetchMock.mock.calls.filter(([url]) =>
+      (url instanceof Request ? url.url : url.toString()).endsWith("/commit"),
+    ),
+  ).toEqual([
+    [
+      expect.stringContaining("/uploads/first/transactions/commit"),
+      { method: "POST" },
+    ],
+    [
+      expect.stringContaining("/uploads/retry/transactions/commit"),
+      { method: "POST" },
+    ],
+  ]);
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "View details for retry.pdf" }),
+  );
+  expect(
+    screen.getByRole("heading", { name: "Processing Results · retry.pdf" }),
+  ).toBeInTheDocument();
 });
 
 it("loads dashboard data from the local API", async () => {

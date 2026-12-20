@@ -57,6 +57,16 @@ type Reconciliation = {
   issues: { check_name: string; severity: string; message: string }[];
 };
 
+type ProcessingResult = {
+  message: string;
+  saved: boolean;
+  inspection?: DocumentInspection;
+  preview?: TransactionPreview;
+  reconciliation?: Reconciliation;
+};
+
+type BatchFile = UploadFileResult & { processing?: ProcessingResult };
+
 type Category = {
   id: string;
   name: string;
@@ -67,15 +77,12 @@ type Category = {
 export function App() {
   const [activeTab, setActiveTab] = useState<Tab>("upload");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [uploadResults, setUploadResults] = useState<UploadFileResult[]>([]);
-  const [statusMessage, setStatusMessage] = useState("No files selected");
-  const [isUploading, setIsUploading] = useState(false);
-  const [preview, setPreview] = useState<TransactionPreview | null>(null);
-  const [inspection, setInspection] = useState<DocumentInspection | null>(null);
-  const [reconciliation, setReconciliation] = useState<Reconciliation | null>(
+  const [uploadResults, setUploadResults] = useState<BatchFile[]>([]);
+  const [selectedResultIndex, setSelectedResultIndex] = useState<number | null>(
     null,
   );
-  const [processingStatus, setProcessingStatus] = useState("");
+  const [statusMessage, setStatusMessage] = useState("No files selected");
+  const [isUploading, setIsUploading] = useState(false);
   const [incomeDate, setIncomeDate] = useState("");
   const [incomeAmount, setIncomeAmount] = useState("");
   const [incomeDescription, setIncomeDescription] = useState("Salary");
@@ -86,6 +93,13 @@ export function App() {
   const [expenseCategoryId, setExpenseCategoryId] = useState("");
   const [expenseCategories, setExpenseCategories] = useState<Category[]>([]);
   const [expenseStatus, setExpenseStatus] = useState("");
+
+  const selectedResult =
+    selectedResultIndex === null
+      ? uploadResults.find((file) => file.processing?.inspection)
+      : uploadResults[selectedResultIndex];
+  const { inspection, preview, reconciliation } =
+    selectedResult?.processing ?? {};
 
   useEffect(() => {
     let cancelled = false;
@@ -193,10 +207,7 @@ export function App() {
     setIsUploading(true);
     setStatusMessage("Uploading");
     setUploadResults([]);
-    setInspection(null);
-    setPreview(null);
-    setReconciliation(null);
-    setProcessingStatus("");
+    setSelectedResultIndex(null);
     try {
       const response = await fetch(`${apiBaseUrl}/uploads`, {
         method: "POST",
@@ -206,19 +217,35 @@ export function App() {
         throw new Error(`Upload failed with status ${response.status}`);
       }
       const payload = (await response.json()) as UploadResponse;
-      setUploadResults(payload.files);
-      setStatusMessage("Upload complete — processing...");
-
-      const processable = payload.files.find(
-        (file) =>
-          (file.status === "accepted" || file.status === "duplicate") &&
-          file.uploaded_file_id,
-      );
-      if (processable?.uploaded_file_id) {
-        await processUpload(processable.uploaded_file_id);
-      } else {
-        setStatusMessage("Upload complete (no new files to process)");
+      const results: BatchFile[] = [...payload.files];
+      setUploadResults([...results]);
+      const processedIds = new Set<string>();
+      let savedFiles = 0;
+      for (const [index, file] of results.entries()) {
+        const fileId = file.uploaded_file_id;
+        if (file.status === "rejected" || !fileId) continue;
+        if (processedIds.has(fileId)) {
+          results[index] = {
+            ...file,
+            processing: {
+              message: "Repeated file in this batch",
+              saved: false,
+            },
+          };
+        } else {
+          processedIds.add(fileId);
+          setStatusMessage(
+            `Processing ${index + 1} of ${results.length} · ${file.original_filename}`,
+          );
+          const processing = await processUpload(fileId);
+          results[index] = { ...file, processing };
+          if (processing.saved) savedFiles += 1;
+        }
+        setUploadResults([...results]);
       }
+      setStatusMessage(
+        `Batch complete · ${savedFiles} of ${results.length} files imported or already available`,
+      );
     } catch (error) {
       setStatusMessage(
         error instanceof Error ? error.message : "Upload failed",
@@ -228,82 +255,52 @@ export function App() {
     }
   }
 
-  async function processUpload(fileId: string) {
+  async function processUpload(fileId: string): Promise<ProcessingResult> {
+    const result: ProcessingResult = {
+      message: "Could not inspect this PDF",
+      saved: false,
+    };
+    const uploadUrl = `${apiBaseUrl}/uploads/${fileId}`;
     try {
-      setProcessingStatus("Inspecting PDF...");
-      const inspectionResp = await fetch(
-        `${apiBaseUrl}/uploads/${fileId}/inspection`,
-      );
-      if (inspectionResp.ok) {
-        const inspectionData =
-          (await inspectionResp.json()) as DocumentInspection;
-        setInspection(inspectionData);
-        if (!inspectionData.selectable_text) {
-          setStatusMessage(
-            inspectionData.ocr_likely_required
-              ? "Upload complete — this PDF needs OCR before transactions can be extracted"
-              : "Upload complete — no selectable text found",
-          );
-          setProcessingStatus("");
-          return;
-        }
-      } else {
-        setProcessingStatus("Could not inspect this PDF");
-        return;
+      const inspectionResp = await fetch(`${uploadUrl}/inspection`);
+      if (!inspectionResp.ok) return result;
+      result.inspection = (await inspectionResp.json()) as DocumentInspection;
+      if (!result.inspection.selectable_text) {
+        result.message = result.inspection.ocr_likely_required
+          ? "This PDF needs OCR before transactions can be extracted"
+          : "No selectable text found";
+        return result;
       }
 
-      setProcessingStatus("Extracting transactions...");
-      const previewResp = await fetch(
-        `${apiBaseUrl}/uploads/${fileId}/transactions/preview`,
-      );
-      if (previewResp.ok) {
-        const previewData = (await previewResp.json()) as TransactionPreview;
-        setPreview(previewData);
-        setProcessingStatus(
-          `Found ${previewData.transaction_count} transactions`,
-        );
-        if (previewData.transaction_count === 0) {
-          setStatusMessage(
-            "Upload complete — text was found, but no transaction rows matched the current parser",
-          );
-          setProcessingStatus("");
-          return;
-        }
-      } else {
-        setProcessingStatus("Could not extract transactions from this PDF");
-        return;
+      result.message = "Could not extract transactions from this PDF";
+      const previewResp = await fetch(`${uploadUrl}/transactions/preview`);
+      if (!previewResp.ok) return result;
+      result.preview = (await previewResp.json()) as TransactionPreview;
+      if (result.preview.transaction_count === 0) {
+        result.message = "No transaction rows matched the current parser";
+        return result;
       }
 
-      // Step 2: Get reconciliation
-      setProcessingStatus((s) => s + " — Reconciling...");
-      const reconResp = await fetch(
-        `${apiBaseUrl}/uploads/${fileId}/reconciliation`,
-      );
-      if (reconResp.ok) {
-        const reconData = (await reconResp.json()) as Reconciliation;
-        setReconciliation(reconData);
-      }
+      result.reconciliation = await fetch(`${uploadUrl}/reconciliation`)
+        .then(async (response) =>
+          response.ok ? ((await response.json()) as Reconciliation) : undefined,
+        )
+        .catch(() => undefined);
 
-      // Step 3: Commit transactions to database
-      setProcessingStatus((s) => s + " — Saving...");
-      const commitResp = await fetch(
-        `${apiBaseUrl}/uploads/${fileId}/transactions/commit`,
-        { method: "POST" },
-      );
-      if (commitResp.ok) {
-        const commitData = (await commitResp.json()) as {
-          committed_count: number;
-        };
-        setStatusMessage(
-          `Processing complete — ${commitData.committed_count} transactions saved`,
-        );
-      } else {
-        setStatusMessage("Processing complete — could not save transactions");
-      }
-      setProcessingStatus("");
+      result.message = "Could not save transactions";
+      const commitResp = await fetch(`${uploadUrl}/transactions/commit`, {
+        method: "POST",
+      });
+      if (!commitResp.ok) return result;
+      const commitData = (await commitResp.json()) as {
+        committed_count: number;
+      };
+      result.message = `${commitData.committed_count} transactions available in Review`;
+      result.saved = true;
     } catch {
-      setProcessingStatus("Processing error occurred");
+      return result;
     }
+    return result;
   }
 
   return (
@@ -368,6 +365,7 @@ export function App() {
                     type="file"
                     accept="application/pdf,.pdf"
                     multiple
+                    disabled={isUploading}
                     onChange={(event) => {
                       const files = Array.from(event.currentTarget.files ?? []);
                       setSelectedFiles(files);
@@ -393,23 +391,30 @@ export function App() {
                 </p>
                 {uploadResults.length > 0 ? (
                   <ul className="uploadResults" aria-label="Upload results">
-                    {uploadResults.map((result) => (
-                      <li key={`${result.original_filename}-${result.status}`}>
+                    {uploadResults.map((result, index) => (
+                      <li key={index}>
                         <strong>{result.original_filename}</strong>
                         <span>{result.status}</span>
-                        {result.error_message ? (
+                        {result.error_message && (
                           <em>{result.error_message}</em>
-                        ) : null}
-                        {result.uploaded_file_id ? (
-                          <code>{result.uploaded_file_id}</code>
+                        )}
+                        {result.processing && (
+                          <p>{result.processing.message}</p>
+                        )}
+                        {result.processing?.inspection ? (
+                          <button
+                            type="button"
+                            aria-label={`View details for ${result.original_filename}`}
+                            aria-pressed={selectedResult === result}
+                            onClick={() => setSelectedResultIndex(index)}
+                          >
+                            View details
+                          </button>
                         ) : null}
                       </li>
                     ))}
                   </ul>
                 ) : null}
-                {processingStatus && (
-                  <p className="uploadStatus">{processingStatus}</p>
-                )}
               </section>
 
               {/* Manual Income Entry */}
@@ -539,9 +544,11 @@ export function App() {
               </section>
 
               {/* Processing Results */}
-              {inspection && (
+              {selectedResult && inspection && (
                 <section className="processingResults">
-                  <h2>Processing Results</h2>
+                  <h2>
+                    Processing Results · {selectedResult.original_filename}
+                  </h2>
                   <dl className="metadata">
                     <div>
                       <dt>Pages</dt>
