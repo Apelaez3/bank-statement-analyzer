@@ -4,14 +4,18 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, field_serializer
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from bank_analyzer_backend.categorization import categorize_transactions
 from bank_analyzer_backend.database import get_db_session
+from bank_analyzer_backend.document_analysis import DocumentInspection
 from bank_analyzer_backend.extraction_routes import stored_pdf_path
 from bank_analyzer_backend.models import Account, Statement, Transaction, UploadedFile, User
 from bank_analyzer_backend.parser_adapters import generic_parser_adapter
-from bank_analyzer_backend.transaction_parsing import ParsedTransaction as ParsedTxn, parse_transactions
+from bank_analyzer_backend.transaction_parsing import ParsedTransaction as ParsedTxn
+from bank_analyzer_backend.transaction_parsing import parse_transactions
+from bank_analyzer_backend.upload_service import cached_upload_result
 
 router = APIRouter(prefix="/uploads", tags=["transactions"])
 
@@ -58,11 +62,17 @@ def preview_transactions(
     uploaded = session.get(UploadedFile, uploaded_file_id)
     if uploaded is None:
         raise HTTPException(status_code=404, detail="Uploaded file was not found.")
+    cached = cached_upload_result(session, uploaded.id)
+    if cached is not None:
+        return TransactionPreviewResponse.model_validate(cached["preview"])
     inspection = generic_parser_adapter.inspect(stored_pdf_path(uploaded))
-    parsed = parse_transactions(inspection)
+    return preview_response(uploaded.id, parse_transactions(inspection))
+
+
+def preview_response(file_id: str, parsed: list[ParsedTxn]) -> TransactionPreviewResponse:
     transactions = [ParsedTransactionResponse(**transaction.__dict__) for transaction in parsed]
     return TransactionPreviewResponse(
-        uploaded_file_id=uploaded.id,
+        uploaded_file_id=file_id,
         transaction_count=len(transactions),
         review_count=sum(1 for transaction in transactions if transaction.requires_review),
         transactions=transactions,
@@ -116,30 +126,48 @@ def commit_transactions(
     if uploaded is None:
         raise HTTPException(status_code=404, detail="Uploaded file was not found.")
 
-    # Check if already committed
-    if uploaded.statement_id is not None:
-        existing_stmt = session.get(Statement, uploaded.statement_id)
-        if existing_stmt:
-            count = (
-                session.query(Transaction)
-                .filter(Transaction.statement_id == existing_stmt.id)
-                .count()
-            )
-            return CommitResponse(
-                uploaded_file_id=uploaded.id,
-                statement_id=existing_stmt.id,
-                account_id=existing_stmt.account_id,
-                committed_count=count,
-            )
+    existing = existing_import(session, uploaded)
+    if existing is not None:
+        return existing
 
     inspection = generic_parser_adapter.inspect(stored_pdf_path(uploaded))
-    parsed = parse_transactions(inspection)
+    result = persist_statement(session, uploaded, inspection, parse_transactions(inspection))
+    session.commit()
+    return result
+
+
+def existing_import(session: Session, uploaded: UploadedFile) -> CommitResponse | None:
+    statement = session.get(Statement, uploaded.statement_id) if uploaded.statement_id else None
+    if statement is None:
+        return None
+    return CommitResponse(
+        uploaded_file_id=uploaded.id,
+        statement_id=statement.id,
+        account_id=statement.account_id,
+        committed_count=session.query(Transaction).filter_by(statement_id=statement.id).count(),
+    )
+
+
+def persist_statement(
+    session: Session,
+    uploaded: UploadedFile,
+    inspection: DocumentInspection,
+    parsed: list[ParsedTxn],
+) -> CommitResponse:
+    # Take the write lock before checking again, including when a legacy commit races a job.
+    session.execute(
+        update(UploadedFile)
+        .where(UploadedFile.id == uploaded.id)
+        .values(status=UploadedFile.status)
+    )
+    session.refresh(uploaded)
+    existing = existing_import(session, uploaded)
+    if existing is not None:
+        return existing
 
     currency = inspection.probable_currency or "COP"
     user = _get_or_create_default_user(session)
-    account = _get_or_create_account(
-        session, user, inspection.probable_bank_identifier, currency
-    )
+    account = _get_or_create_account(session, user, inspection.probable_bank_identifier, currency)
 
     # Derive period from transactions
     dates = [t.transaction_date for t in parsed if t.transaction_date]
@@ -160,6 +188,7 @@ def commit_transactions(
     uploaded.statement_id = statement.id
     uploaded.status = "processed"
 
+    committed_txns = []
     for txn in parsed:
         db_txn = Transaction(
             statement_id=statement.id,
@@ -179,23 +208,14 @@ def commit_transactions(
             status="active",
         )
         session.add(db_txn)
+        committed_txns.append(db_txn)
 
-    session.flush()
-
-    # Auto-categorize all committed transactions
-    committed_txns = (
-        session.query(Transaction)
-        .filter(Transaction.statement_id == statement.id)
-        .all()
-    )
     results = categorize_transactions(session, committed_txns, respect_user_confirmed=False)
-    for txn_obj, result in zip(committed_txns, results):
+    for txn_obj, result in zip(committed_txns, results, strict=True):
         if result.category_id:
             txn_obj.category_id = result.category_id
             txn_obj.categorization_source = result.source
             txn_obj.categorization_confidence = result.confidence
-
-    session.commit()
 
     return CommitResponse(
         uploaded_file_id=uploaded.id,

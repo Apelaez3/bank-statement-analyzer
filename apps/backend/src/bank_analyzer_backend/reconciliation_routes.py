@@ -9,8 +9,13 @@ from bank_analyzer_backend.database import get_db_session
 from bank_analyzer_backend.extraction_routes import stored_pdf_path
 from bank_analyzer_backend.models import UploadedFile
 from bank_analyzer_backend.parser_adapters import generic_parser_adapter
-from bank_analyzer_backend.reconciliation import ValidationIssue, reconcile_transactions
+from bank_analyzer_backend.reconciliation import (
+    ReconciliationSummary,
+    ValidationIssue,
+    reconcile_transactions,
+)
 from bank_analyzer_backend.transaction_parsing import parse_transactions
+from bank_analyzer_backend.upload_service import cached_upload_result
 
 router = APIRouter(prefix="/uploads", tags=["reconciliation"])
 
@@ -78,10 +83,18 @@ def reconcile_uploaded_pdf(
     uploaded = session.get(UploadedFile, uploaded_file_id)
     if uploaded is None:
         raise HTTPException(status_code=404, detail="Uploaded file was not found.")
+    cached = cached_upload_result(session, uploaded.id)
+    if cached is not None:
+        return ReconciliationResponse.model_validate(cached["reconciliation"])
     inspection = generic_parser_adapter.inspect(stored_pdf_path(uploaded))
-    summary = reconcile_transactions(inspection, parse_transactions(inspection))
+    return reconciliation_response(
+        uploaded.id, reconcile_transactions(inspection, parse_transactions(inspection))
+    )
+
+
+def reconciliation_response(file_id: str, summary: ReconciliationSummary) -> ReconciliationResponse:
     return ReconciliationResponse(
-        uploaded_file_id=uploaded.id,
+        uploaded_file_id=file_id,
         opening_balance=summary.opening_balance,
         closing_balance=summary.closing_balance,
         total_debits=summary.total_debits,

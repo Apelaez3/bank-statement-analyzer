@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -13,8 +14,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("renders the application shell", () => {
-  render(<App />);
+it("renders the application shell", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+    Promise.resolve(Response.json([])),
+  );
+  await act(async () => {
+    render(<App />);
+    await Promise.resolve();
+  });
 
   expect(
     screen.getByRole("heading", { name: "Bank Statement Analyzer" }),
@@ -28,98 +35,90 @@ it("renders the application shell", () => {
   expect(screen.getByText(/Files are processed locally/i)).toBeInTheDocument();
 });
 
-it("imports every usable PDF in a batch and reports each file's result", async () => {
-  const files = [
-    {
-      original_filename: "first.pdf",
-      uploaded_file_id: "first",
-      status: "accepted",
-    },
-    {
-      original_filename: "unreadable.pdf",
-      uploaded_file_id: "unreadable",
-      status: "accepted",
-    },
-    {
-      original_filename: "retry.pdf",
-      uploaded_file_id: "retry",
-      status: "duplicate",
-    },
-    {
-      original_filename: "repeat.pdf",
-      uploaded_file_id: "retry",
-      status: "duplicate",
-    },
-  ];
+it("shows saved PDFs and retries a failed import without re-uploading the file", async () => {
+  const pdf = {
+    uploaded_file_id: "first",
+    original_filename: "statement.pdf",
+    uploaded_at: "2026-12-20T14:00:00",
+    statement_id: null,
+    job_status: "failed",
+    error_message: "No transaction rows matched the current parser.",
+    transaction_count: 0,
+    has_details: true,
+  };
+  let retried = false;
   const fetchMock = vi
     .spyOn(globalThis, "fetch")
-    .mockImplementation((input) => {
+    .mockImplementation((input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (url.pathname === "/categories")
         return Promise.resolve(Response.json([]));
-      if (url.pathname === "/uploads")
-        return Promise.resolve(Response.json({ files }));
-      if (url.pathname === "/uploads/unreadable/inspection") {
-        return Promise.reject(new Error("Connection interrupted"));
-      }
-      if (url.pathname.endsWith("/inspection")) {
+      if (url.pathname === "/uploads") {
         return Promise.resolve(
-          Response.json({ selectable_text: true, page_count: 1 }),
+          Response.json([
+            retried
+              ? {
+                  ...pdf,
+                  job_status: "completed",
+                  error_message: null,
+                  transaction_count: 3,
+                }
+              : pdf,
+          ]),
         );
       }
-      if (url.pathname.endsWith("/preview")) {
+      if (url.pathname === "/uploads/first/retry" && init?.method === "POST") {
+        retried = true;
+        return Promise.resolve(
+          Response.json({ job_status: "queued" }, { status: 202 }),
+        );
+      }
+      if (url.pathname === "/uploads/first/details") {
         return Promise.resolve(
           Response.json({
-            transaction_count: 3,
-            review_count: 0,
-            transactions: [],
+            inspection: { selectable_text: true, page_count: 1 },
+            preview: {
+              transaction_count: 3,
+              review_count: 0,
+              transactions: [],
+            },
+            reconciliation: null,
           }),
         );
       }
-      if (url.pathname.endsWith("/commit")) {
-        return Promise.resolve(Response.json({ committed_count: 3 }));
-      }
-      return Promise.resolve(new Response(null, { status: 503 }));
+      return Promise.resolve(new Response(null, { status: 404 }));
     });
 
   render(<App />);
-  fireEvent.change(screen.getByLabelText("PDF files"), {
-    target: {
-      files: files.map((file) => new File([], file.original_filename)),
-    },
-  });
-  const uploadPanel = screen.getByRole("region", { name: "Upload statements" });
-  fireEvent.click(within(uploadPanel).getByRole("button", { name: "Upload" }));
-
+  const history = screen.getByRole("region", { name: "Upload history" });
   expect(
-    await screen.findByText(/Batch complete · 2 of 4/),
+    await within(history).findByText("Needs attention"),
   ).toBeInTheDocument();
-  expect(
-    screen.getAllByText("3 transactions available in Review"),
-  ).toHaveLength(2);
-  expect(screen.getByText("Could not inspect this PDF")).toBeInTheDocument();
-  expect(screen.getByText("Repeated file in this batch")).toBeInTheDocument();
-  expect(
-    fetchMock.mock.calls.filter(([url]) =>
-      (url instanceof Request ? url.url : url.toString()).endsWith("/commit"),
-    ),
-  ).toEqual([
-    [
-      expect.stringContaining("/uploads/first/transactions/commit"),
-      { method: "POST" },
-    ],
-    [
-      expect.stringContaining("/uploads/retry/transactions/commit"),
-      { method: "POST" },
-    ],
-  ]);
-
   fireEvent.click(
-    screen.getByRole("button", { name: "View details for retry.pdf" }),
+    within(history).getByRole("button", { name: "Retry statement.pdf" }),
   );
   expect(
-    screen.getByRole("heading", { name: "Processing Results · retry.pdf" }),
+    await within(history).findByText(/3 transactions/),
   ).toBeInTheDocument();
+
+  fireEvent.click(
+    within(history).getByRole("button", {
+      name: "View details for statement.pdf",
+    }),
+  );
+  expect(
+    await screen.findByRole("heading", {
+      name: "Processing Results · statement.pdf",
+    }),
+  ).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("/uploads/first/retry"),
+    { method: "POST" },
+  );
+  expect(fetchMock).not.toHaveBeenCalledWith(
+    expect.stringMatching(/\/uploads$/),
+    expect.objectContaining({ method: "POST" }),
+  );
 });
 
 it("loads dashboard data from the local API", async () => {
@@ -127,6 +126,7 @@ it("loads dashboard data from the local API", async () => {
     .spyOn(globalThis, "fetch")
     .mockImplementation((input) => {
       const url = input instanceof Request ? input.url : input.toString();
+      if (url.endsWith("/uploads")) return Promise.resolve(Response.json([]));
       if (url.includes("/analytics")) {
         return Promise.resolve(
           new Response(

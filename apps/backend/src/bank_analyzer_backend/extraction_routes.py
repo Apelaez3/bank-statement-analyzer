@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
@@ -7,8 +8,10 @@ from sqlalchemy.orm import Session
 
 from bank_analyzer_backend.config import get_settings
 from bank_analyzer_backend.database import get_db_session
+from bank_analyzer_backend.document_analysis import DocumentInspection
 from bank_analyzer_backend.models import UploadedFile
 from bank_analyzer_backend.parser_adapters import generic_parser_adapter
+from bank_analyzer_backend.upload_service import cached_upload_result
 
 router = APIRouter(prefix="/uploads", tags=["extraction"])
 
@@ -57,27 +60,19 @@ def inspect_uploaded_pdf(
     if uploaded is None:
         raise HTTPException(status_code=404, detail="Uploaded file was not found.")
 
-    inspection = generic_parser_adapter.inspect(stored_pdf_path(uploaded))
-    return DocumentInspectionResponse(
-        uploaded_file_id=uploaded.id,
-        parser_adapter=generic_parser_adapter.name,
-        page_count=inspection.page_count,
-        selectable_text=inspection.selectable_text,
-        image_based=inspection.image_based,
-        ocr_likely_required=inspection.ocr_likely_required,
-        ocr_available=inspection.ocr_available,
-        probable_statement_period=inspection.probable_statement_period,
-        probable_currency=inspection.probable_currency,
-        probable_bank_identifier=inspection.probable_bank_identifier,
-        extraction_confidence=inspection.extraction_confidence,
-        pages=[
-            PageExtractionResponse(
-                page_number=page.page_number,
-                method=page.method,
-                text=page.text,
-                confidence=page.confidence,
-                requires_review=page.requires_review,
-            )
-            for page in inspection.pages
-        ],
+    cached = cached_upload_result(session, uploaded.id)
+    if cached is not None:
+        return DocumentInspectionResponse.model_validate(cached["inspection"])
+    return inspection_response(
+        uploaded.id, generic_parser_adapter.inspect(stored_pdf_path(uploaded))
+    )
+
+
+def inspection_response(file_id: str, inspection: DocumentInspection) -> DocumentInspectionResponse:
+    return DocumentInspectionResponse.model_validate(
+        {
+            "uploaded_file_id": file_id,
+            "parser_adapter": generic_parser_adapter.name,
+            **asdict(inspection),
+        }
     )

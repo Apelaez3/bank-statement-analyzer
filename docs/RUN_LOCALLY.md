@@ -80,6 +80,8 @@ Activate the virtual environment first:
 
 ```bash
 . .venv/bin/activate
+mkdir -p data
+python -m alembic -c apps/backend/alembic.ini upgrade head
 python -m bank_analyzer_backend
 ```
 
@@ -120,6 +122,11 @@ The frontend usually runs at:
 ```text
 http://localhost:5173
 ```
+
+Upload PDFs from the **Upload** tab. The backend processes each saved file in
+the background, even if you leave the tab. **Upload history** shows each
+document's progress, saved details, and any error. Use **Retry** for a failed
+import to reuse the saved PDF. Keep the backend running while imports finish.
 
 If you want to force a specific frontend port:
 

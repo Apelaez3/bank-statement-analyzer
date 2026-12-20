@@ -1,9 +1,10 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from sqlalchemy import (
+    JSON,
     Date,
     DateTime,
     ForeignKey,
@@ -283,7 +284,10 @@ class UserCorrection(TimestampMixin, Base):
 
 class ProcessingJob(TimestampMixin, Base):
     __tablename__ = "processing_jobs"
-    __table_args__ = (Index("ix_processing_jobs_status_created", "status", "created_at"),)
+    __table_args__ = (
+        Index("ix_processing_jobs_status_created", "status", "created_at"),
+        Index("ix_processing_jobs_upload_type", "uploaded_file_id", "job_type", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_text)
     statement_id: Mapped[str | None] = mapped_column(ForeignKey("statements.id"), index=True)
@@ -296,6 +300,9 @@ class ProcessingJob(TimestampMixin, Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    transaction_count: Mapped[int | None]
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), deferred=True)
 
     statement: Mapped[Statement | None] = relationship(back_populates="processing_jobs")
     uploaded_file: Mapped[UploadedFile | None] = relationship(back_populates="processing_jobs")

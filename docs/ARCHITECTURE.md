@@ -139,49 +139,26 @@ sequenceDiagram
     participant U as User
     participant FE as Frontend
     participant API as Backend API
-    participant FS as File System
+    participant W as Statement worker
     participant DB as Database
 
-    U->>FE: Select PDF file(s)
-    FE->>API: POST /uploads (multipart/form-data)
-    
-    loop Each file
-        API->>API: Validate MIME type (application/pdf)
-        API->>FS: Stream to temp file (1MB chunks)
-        API->>API: Calculate SHA256 digest
-        API->>API: Check size ≤ 10MB
-        API->>API: inspect_pdf() — empty? encrypted? has pages?
-        API->>DB: Check duplicate (SHA256)
-        alt New file
-            API->>FS: Move to uploads/{uuid}.pdf
-            API->>DB: Create UploadedFile + ProcessingJob
-        else Duplicate
-            API->>DB: Return existing UploadedFile reference
-        end
+    U->>FE: Select PDF files
+    FE->>API: POST /uploads
+    API->>API: Validate files, deduplicate by SHA256, and store new PDFs
+    API->>DB: Save each new file with a queued processing job
+    API-->>FE: Per-file upload results
+    W->>DB: Claim one queued job
+    W->>W: Extract text, parse once, and reconcile
+    alt Transactions found
+        W->>DB: Save the statement, categorize transactions, and complete the job
+    else Extraction failed
+        W->>DB: Save the failure and any available processing results
     end
-    
-    API-->>FE: Upload results [{status, file_id, errors}]
-
-    FE->>API: GET /uploads/{id}/inspection
-    API->>FS: Read PDF pages (pypdf)
-    API->>API: Detect currency, period, bank
-    API-->>FE: DocumentInspection
-
-    FE->>API: GET /uploads/{id}/transactions/preview
-    API->>API: Parse text → regex extraction
-    API-->>FE: TransactionPreview [{date, desc, debit, credit, confidence}]
-
-    FE->>API: GET /uploads/{id}/reconciliation
-    API->>API: Compare parsed totals vs statement amounts
-    API-->>FE: Reconciliation {verified, issues[]}
-
-    FE->>API: POST /uploads/{id}/transactions/commit
-    API->>DB: Create Account (if needed)
-    API->>DB: Create Statement (period from dates)
-    API->>DB: Bulk insert Transactions
-    API->>API: Auto-categorize (rule engine)
-    API->>DB: Update category assignments
-    API-->>FE: CommitResponse {committed_count}
+    FE->>API: GET /uploads
+    API-->>FE: Persisted history and job status
+    opt View details or retry
+        FE->>API: GET /uploads/{id}/details or POST /uploads/{id}/retry
+    end
 ```
 
 ---
@@ -480,7 +457,10 @@ erDiagram
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `POST` | `/uploads` | Upload PDF file(s), validate, deduplicate, store |
+| `POST` | `/uploads` | Validate, deduplicate, and queue new PDFs |
+| `GET` | `/uploads` | List saved PDFs and their processing progress |
+| `GET` | `/uploads/{id}/details` | Read saved extraction, preview, and reconciliation details |
+| `POST` | `/uploads/{id}/retry` | Requeue a failed import using the saved file |
 | `GET` | `/uploads/{id}/status` | Check processing job status |
 | `GET` | `/uploads/{id}/inspection` | PDF page analysis (text, OCR, currency) |
 | `GET` | `/uploads/{id}/transactions/preview` | Parse & preview transactions |
