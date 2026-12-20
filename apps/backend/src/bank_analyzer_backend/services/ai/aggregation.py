@@ -11,12 +11,14 @@ from typing import Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.sql.elements import ColumnElement
 
 from bank_analyzer_backend.analytics import compute_analytics
 from bank_analyzer_backend.models import Transaction
 
 ZERO = Decimal("0.00")
 TWO_PLACES = Decimal("0.01")
+DISMISSED_AI_SUGGESTION = "ai_dismissed"
 
 
 @dataclass(frozen=True)
@@ -43,12 +45,25 @@ def display_merchant(description: str) -> str:
     return " ".join(word.capitalize() for word in normalized.split())
 
 
-def load_ai_transactions(session: Session, filters: AiFilters) -> list[Transaction]:
-    stmt = (
-        select(Transaction)
-        .options(joinedload(Transaction.category), joinedload(Transaction.merchant_mapping))
-        .where(Transaction.status.in_(["active", "split"]))
+def eligible_for_classification() -> tuple[ColumnElement[bool], ...]:
+    return (
+        Transaction.status == "active",
+        Transaction.category_id.is_(None),
+        Transaction.user_confirmed.is_(False),
+        Transaction.categorization_source.is_distinct_from(DISMISSED_AI_SUGGESTION),
     )
+
+
+def load_ai_transactions(
+    session: Session, filters: AiFilters, *, uncategorized_only: bool = False
+) -> list[Transaction]:
+    stmt = select(Transaction)
+    if uncategorized_only:
+        stmt = stmt.where(*eligible_for_classification())
+    else:
+        stmt = stmt.options(
+            joinedload(Transaction.category), joinedload(Transaction.merchant_mapping)
+        ).where(Transaction.status.in_(["active", "split"]))
     if filters.statement_id:
         stmt = stmt.where(Transaction.statement_id == filters.statement_id)
     if filters.account_id:

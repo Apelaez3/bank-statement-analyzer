@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 from sqlalchemy.orm import Session
 
 from bank_analyzer_backend.database import get_db_session
 from bank_analyzer_backend.services.ai import AiService, get_ai_service
 from bank_analyzer_backend.services.ai.aggregation import AiFilters
+from bank_analyzer_backend.services.ai.analytics_chat import answer_from_analytics
 from bank_analyzer_backend.services.ai.provider import AiProviderError
+from bank_analyzer_backend.services.ai.service import InvalidClassificationReview
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -41,6 +43,8 @@ class ClassificationItemResponse(BaseModel):
     ai_version: str
     prompt_version: str
     cached: bool
+    kind: str
+    transaction_ids: list[str]
 
     @field_serializer("confidence")
     def serialize_decimal(self, value: Decimal) -> str:
@@ -55,6 +59,19 @@ class ClassificationRunResponse(BaseModel):
     cached_merchants: int
     ai_requests: int
     classifications: list[ClassificationItemResponse]
+
+
+class ClassificationReviewRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    normalized_merchant: str
+    transaction_ids: list[str] = Field(min_length=1)
+    action: Literal["accept", "reject"]
+    category_id: str | None = None
+
+
+class ClassificationReviewResponse(BaseModel):
+    updated_count: int
 
 
 class MonthlyRequest(BaseModel):
@@ -90,13 +107,17 @@ class AiJsonResponse(BaseModel):
     result: dict[str, Any]
 
 
+class ChatResponse(AiJsonResponse):
+    source: Literal["analytics", "ai"]
+
+
 @router.post("/classify-transactions", response_model=ClassificationRunResponse)
 def classify_transactions(
     request: ClassificationRequest,
     session: Annotated[Session, Depends(get_db_session)],
     ai_service: Annotated[AiService, Depends(get_ai_service)],
 ) -> ClassificationRunResponse:
-    """Classify unique merchants from structured transactions and cache results."""
+    """Suggest categories for uncategorized merchants and cache the model results."""
     try:
         run = ai_service.classify_transactions(
             session,
@@ -127,10 +148,36 @@ def classify_transactions(
                 ai_version=item.ai_version,
                 prompt_version=item.prompt_version,
                 cached=item.cached,
+                kind=item.kind,
+                transaction_ids=item.transaction_ids,
             )
             for item in run.classifications
         ],
     )
+
+
+@router.post("/classify-transactions/review", response_model=ClassificationReviewResponse)
+def review_classification(
+    request: ClassificationReviewRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    ai_service: Annotated[AiService, Depends(get_ai_service)],
+) -> ClassificationReviewResponse:
+    """Apply or dismiss a suggestion for the selected transactions."""
+    if request.action == "reject" and request.category_id is not None:
+        raise HTTPException(
+            status_code=422, detail="A category override requires accepting the suggestion."
+        )
+    try:
+        updated_count = ai_service.review_classification(
+            session,
+            normalized_merchant=request.normalized_merchant,
+            transaction_ids=request.transaction_ids,
+            accept=request.action == "accept",
+            category_id=request.category_id,
+        )
+    except InvalidClassificationReview as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ClassificationReviewResponse(updated_count=updated_count)
 
 
 @router.post("/insights/monthly", response_model=AiJsonResponse)
@@ -152,28 +199,30 @@ def monthly_insights(
     return AiJsonResponse(result=result)
 
 
-@router.post("/chat", response_model=AiJsonResponse)
+@router.post("/chat", response_model=ChatResponse)
 def financial_chat(
     request: ChatRequest,
     session: Annotated[Session, Depends(get_db_session)],
     ai_service: Annotated[AiService, Depends(get_ai_service)],
-) -> AiJsonResponse:
+) -> ChatResponse:
     if not request.question.strip():
         raise HTTPException(status_code=422, detail="question cannot be empty.")
+    if request.date_from and request.date_to and request.date_from > request.date_to:
+        raise HTTPException(status_code=422, detail="date_from must precede or equal date_to.")
+    filters = AiFilters(
+        statement_id=request.statement_id,
+        account_id=request.account_id,
+        date_from=request.date_from,
+        date_to=request.date_to,
+    )
+    direct_answer = answer_from_analytics(session, request.question, filters)
+    if direct_answer is not None:
+        return ChatResponse(result=direct_answer, source="analytics")
     try:
-        result = ai_service.chat(
-            session,
-            question=request.question,
-            filters=AiFilters(
-                statement_id=request.statement_id,
-                account_id=request.account_id,
-                date_from=request.date_from,
-                date_to=request.date_to,
-            ),
-        )
+        result = ai_service.chat(session, question=request.question, filters=filters)
     except AiProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return AiJsonResponse(result=result)
+    return ChatResponse(result=result, source="ai")
 
 
 @router.post("/recommendations", response_model=AiJsonResponse)

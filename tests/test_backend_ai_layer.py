@@ -176,12 +176,13 @@ def test_classification_batches_unique_merchants_and_reuses_cache(
     assert second.status_code == 200
     first_body = first.json()
     second_body = second.json()
-    assert first_body["unique_merchants"] == 3
+    assert first_body["total_transactions"] == 4
+    assert first_body["unique_merchants"] == 2
     assert first_body["ai_requests"] == 1
     assert second_body["ai_requests"] == 0
-    assert second_body["cached_merchants"] == 3
+    assert second_body["cached_merchants"] == 2
     assert len(provider.calls) == 1
-    assert len(provider.calls[0]["user_payload"]["merchants"]) == 3
+    assert len(provider.calls[0]["user_payload"]["merchants"]) == 2
     classifications = {item["merchant"]: item for item in first_body["classifications"]}
     assert classifications["Exito"]["category"] == "Groceries"
     assert classifications["Exito"]["ai_version"] == "fake-model"
@@ -194,7 +195,7 @@ def test_monthly_insights_chat_and_recommendations_use_aggregates(
 
     insights = client.post("/ai/insights/monthly", json={"year": 2026, "month": 6})
     chat = client.post(
-        "/ai/chat", json={"question": "How much did I spend on restaurants?"}
+        "/ai/chat", json={"question": "What explains the pattern in my expenses?"}
     )
     recommendations = client.post(
         "/ai/recommendations",
@@ -209,6 +210,7 @@ def test_monthly_insights_chat_and_recommendations_use_aggregates(
     assert recommendations.status_code == 200
     assert insights.json()["result"]["insights"]
     assert chat.json()["result"]["answer"]
+    assert chat.json()["source"] == "ai"
     assert (
         recommendations.json()["result"]["recommendations"][0]["priority"] == "medium"
     )

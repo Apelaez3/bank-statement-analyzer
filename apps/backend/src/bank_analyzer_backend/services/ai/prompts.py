@@ -2,9 +2,8 @@
 
 CLASSIFY_MERCHANTS = """Classify bank transaction merchants.
 Return JSON only. Keep merchant names concise and human readable.
-Use practical personal-finance categories such as Groceries, Restaurants,
-Transport, Utilities, Subscriptions, Healthcare, Salary, Transfers, Fees,
-Shopping, Entertainment, Housing, Education, or Other.
+Repeat each normalized_merchant exactly as supplied. Use a category from
+available_categories for that merchant's kind. Return a classifications array.
 Do not infer sensitive attributes. Use confidence from 0 to 1."""
 
 MONTHLY_INSIGHTS = """Write concise monthly financial insights from aggregate data only.

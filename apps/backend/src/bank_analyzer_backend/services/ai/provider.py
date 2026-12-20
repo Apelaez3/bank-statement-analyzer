@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Protocol
 
@@ -125,7 +126,11 @@ class GeminiProvider:
                 {
                     "role": "user",
                     "parts": [
-                        {"text": json.dumps(user_payload, ensure_ascii=True, separators=(",", ":"))},
+                        {
+                            "text": json.dumps(
+                                user_payload, ensure_ascii=True, separators=(",", ":")
+                            )
+                        },
                     ],
                 }
             ],
@@ -181,6 +186,7 @@ class OllamaProvider:
         user_payload: dict[str, Any],
         schema: dict[str, Any],
     ) -> dict[str, Any]:
+        local = urllib.parse.urlsplit(self._base_url).hostname in {"localhost", "127.0.0.1", "::1"}
         body = {
             "model": self.model,
             "messages": [
@@ -190,7 +196,7 @@ class OllamaProvider:
                     "content": json.dumps(user_payload, ensure_ascii=True, separators=(",", ":")),
                 },
             ],
-            "format": "json",
+            "format": schema if local else "json",
             "stream": False,
             "options": {
                 "num_predict": self._max_output_tokens,
@@ -314,7 +320,6 @@ def create_ai_provider(settings: Settings) -> AiProvider:
     if provider_cls is None:
         supported = ", ".join(sorted(_PROVIDERS))
         raise AiProviderError(
-            f"Unsupported AI provider: '{settings.ai_provider}'. "
-            f"Supported providers: {supported}"
+            f"Unsupported AI provider: '{settings.ai_provider}'. Supported providers: {supported}"
         )
     return provider_cls(settings)

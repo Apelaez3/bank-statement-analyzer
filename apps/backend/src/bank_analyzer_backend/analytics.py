@@ -66,6 +66,7 @@ class AnalyticsSummary:
 
     # Counts
     transaction_count: int = 0
+    currencies: set[str] = field(default_factory=set)
     income_count: int = 0
     expense_count: int = 0
 
@@ -149,6 +150,7 @@ def _calculate(
 
     if not transactions:
         return result
+    result.currencies = {transaction.currency for transaction in transactions}
 
     # Determine period
     dates = [t.transaction_date for t in transactions if t.transaction_date]

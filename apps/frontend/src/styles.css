@@ -118,6 +118,58 @@ h1 {
   gap: 12px;
 }
 
+.aiChatForm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.chatAnswer {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.suggestionList {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.suggestionList li {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid #d9e2e6;
+  border-radius: 6px;
+}
+
+.suggestionList li p {
+  margin: 4px 0 0;
+  color: #4f5f68;
+}
+
+.suggestionList .actionRow button {
+  min-width: 0;
+}
+
+.suggestionList .secondaryButton:not(:disabled) {
+  border: 1px solid #bdc9cf;
+  color: #25313a;
+  background: #ffffff;
+}
+
+@media (max-width: 540px) {
+  .aiChatForm {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .resultPanel {
   padding: 16px;
   border: 1px solid #d9e2e6;

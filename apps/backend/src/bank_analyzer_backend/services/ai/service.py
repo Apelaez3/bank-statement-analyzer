@@ -6,24 +6,28 @@ import html
 import json
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cached_property
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from bank_analyzer_backend.config import Settings, get_settings
+from bank_analyzer_backend.default_categories import DEFAULT_CATEGORIES
 from bank_analyzer_backend.models import (
     AiMerchantClassification,
     Category,
-    MerchantMapping,
     Transaction,
 )
 from bank_analyzer_backend.recommendations import generate_recommendations
 from bank_analyzer_backend.services.ai import prompts
 from bank_analyzer_backend.services.ai.aggregation import (
+    DISMISSED_AI_SUGGESTION,
     AiFilters,
     aggregate_financial_context,
     display_merchant,
+    eligible_for_classification,
     load_ai_transactions,
     month_filters,
     normalize_merchant,
@@ -43,6 +47,8 @@ class MerchantClassificationResult:
     ai_version: str
     prompt_version: str
     cached: bool
+    kind: str
+    transaction_ids: list[str]
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,10 @@ class ClassificationRun:
     classifications: list[MerchantClassificationResult]
 
 
+class InvalidClassificationReview(ValueError):
+    """The classification review request no longer matches an applicable suggestion."""
+
+
 class AiService:
     def __init__(
         self,
@@ -61,7 +71,11 @@ class AiService:
         provider: AiProvider | None = None,
     ) -> None:
         self._settings = settings
-        self._provider = provider or create_ai_provider(settings)
+        self._configured_provider = provider
+
+    @cached_property
+    def _provider(self) -> AiProvider:
+        return self._configured_provider or create_ai_provider(self._settings)
 
     def classify_transactions(
         self,
@@ -70,18 +84,34 @@ class AiService:
         filters: AiFilters,
         batch_size: int = 20,
     ) -> ClassificationRun:
-        transactions = load_ai_transactions(session, filters)
-        merchant_samples = _merchant_samples(transactions)
-        cached = _load_cached_classifications(session, list(merchant_samples))
-        missing_keys = [key for key in merchant_samples if key not in cached]
+        transactions = load_ai_transactions(session, filters, uncategorized_only=True)
+        merchant_transactions: dict[str, list[Transaction]] = {}
+        for transaction in transactions:
+            normalized = normalize_merchant(transaction.description)
+            if normalized != "unknown":
+                merchant_transactions.setdefault(normalized, []).append(transaction)
+        cached = _load_cached_classifications(session, list(merchant_transactions))
+        missing_keys = [key for key in merchant_transactions if key not in cached]
+        categories = _classification_categories(session)
+        available_categories = {kind: sorted(names.values()) for kind, names in categories.items()}
+        batch_limit = 5 if self._settings.ai_provider == "ollama" else 50
 
         ai_requests = 0
-        for chunk in _chunks(missing_keys, max(1, min(batch_size, 50))):
+        for chunk in _chunks(missing_keys, max(1, min(batch_size, batch_limit))):
             payload = {
-                "merchants": [merchant_samples[key] for key in chunk],
+                "merchants": [
+                    {
+                        "normalized_merchant": key,
+                        "merchant": display_merchant(merchant_transactions[key][0].description),
+                        "kind": _transaction_kind(merchant_transactions[key][0]),
+                    }
+                    for key in chunk
+                ],
+                "available_categories": available_categories,
                 "output_contract": {
+                    "normalized_merchant": "copy the exact normalized_merchant from input",
                     "merchant": "clean merchant display name",
-                    "category": "personal finance category",
+                    "category": "choose a category listed for the merchant's kind",
                     "subcategory": "specific subcategory or null",
                     "confidence": "number from 0 to 1",
                 },
@@ -94,13 +124,18 @@ class AiService:
             ai_requests += 1
             for item in _classification_items(response):
                 normalized = str(item.get("normalized_merchant", "")).strip()
-                if normalized not in merchant_samples:
+                if normalized not in chunk or normalized in cached:
+                    continue
+                transaction = merchant_transactions[normalized][0]
+                kind = _transaction_kind(transaction)
+                category = _resolve_category_name(categories, kind, str(item.get("category", "")))
+                if category is None:
                     continue
                 cached[normalized] = _store_classification(
                     session,
                     normalized_merchant=normalized,
-                    merchant=str(item.get("merchant") or merchant_samples[normalized]["merchant"]),
-                    category=str(item.get("category") or "Other"),
+                    merchant=str(item.get("merchant") or display_merchant(transaction.description)),
+                    category=category,
                     subcategory=_optional_str(item.get("subcategory")),
                     confidence=_confidence(item.get("confidence")),
                     provider_name=self._provider.provider_name,
@@ -108,29 +143,112 @@ class AiService:
                     prompt_version=self._settings.ai_prompt_version,
                     raw_response=item,
                 )
+            session.commit()
 
-        for transaction in transactions:
-            normalized = normalize_merchant(transaction.description)
-            classification = cached.get(normalized)
-            if classification is None:
-                continue
-            _apply_classification(session, transaction, classification)
-
-        session.commit()
-        results = [
-            _classification_result(
-                classification,
-                cached=classification.normalized_merchant not in missing_keys,
-            )
-            for classification in cached.values()
-        ]
+        results = []
+        for normalized, classification in cached.items():
+            group = merchant_transactions[normalized]
+            for kind in dict.fromkeys(_transaction_kind(transaction) for transaction in group):
+                category = _resolve_category_name(categories, kind, classification.category)
+                if category is not None:
+                    results.append(
+                        _classification_result(
+                            classification,
+                            category=category,
+                            kind=kind,
+                            transaction_ids=[
+                                transaction.id
+                                for transaction in group
+                                if _transaction_kind(transaction) == kind
+                            ],
+                            cached=normalized not in missing_keys,
+                        )
+                    )
+                    break
         return ClassificationRun(
             total_transactions=len(transactions),
-            unique_merchants=len(merchant_samples),
-            cached_merchants=len(merchant_samples) - len(missing_keys),
+            unique_merchants=len(merchant_transactions),
+            cached_merchants=len(merchant_transactions) - len(missing_keys),
             ai_requests=ai_requests,
             classifications=sorted(results, key=lambda item: item.normalized_merchant),
         )
+
+    def review_classification(
+        self,
+        session: Session,
+        *,
+        normalized_merchant: str,
+        transaction_ids: list[str],
+        accept: bool,
+        category_id: str | None = None,
+    ) -> int:
+        classification = _load_cached_classifications(session, [normalized_merchant]).get(
+            normalized_merchant
+        )
+        if classification is None:
+            raise InvalidClassificationReview("The merchant suggestion could not be found.")
+        transactions = [
+            transaction
+            for transaction in session.scalars(
+                select(Transaction).where(
+                    Transaction.id.in_(transaction_ids), *eligible_for_classification()
+                )
+            )
+            if normalize_merchant(transaction.description) == normalized_merchant
+        ]
+        if not transactions:
+            return 0
+        categories = _classification_categories(session)
+        applicable = [
+            transaction
+            for transaction in transactions
+            if _resolve_category_name(
+                categories, _transaction_kind(transaction), classification.category
+            )
+            is not None
+        ]
+        chosen_category = session.get(Category, category_id) if category_id is not None else None
+        if category_id is not None and (
+            chosen_category is None
+            or any(_transaction_kind(item) != chosen_category.kind for item in applicable)
+        ):
+            raise InvalidClassificationReview("Choose a category matching the transaction type.")
+
+        updated_count = 0
+        for transaction in applicable:
+            values: dict[str, Any] = {
+                "categorization_source": DISMISSED_AI_SUGGESTION,
+                "categorization_confidence": None,
+            }
+            if accept:
+                kind = _transaction_kind(transaction)
+                category_name = _resolve_category_name(categories, kind, classification.category)
+                if category_name is None:
+                    continue
+                category = chosen_category or _get_or_create_category(
+                    session, category_name, kind=kind
+                )
+                values = {
+                    "category_id": category.id,
+                    "categorization_source": "user_correction" if chosen_category else "ai",
+                    "categorization_confidence": (
+                        Decimal("1.0000") if chosen_category else classification.confidence
+                    ),
+                    "user_confirmed": True,
+                }
+            updated = session.scalar(
+                update(Transaction)
+                .where(
+                    Transaction.id == transaction.id,
+                    Transaction.description == transaction.description,
+                    *eligible_for_classification(),
+                )
+                .values(**values)
+                .returning(Transaction.id)
+            )
+            updated_count += updated is not None
+        session.commit()
+        return updated_count
 
     def monthly_insights(
         self,
@@ -219,22 +337,36 @@ class AiService:
         )
 
 
-def _merchant_samples(transactions: list[Transaction]) -> dict[str, dict[str, Any]]:
-    samples: dict[str, dict[str, Any]] = {}
-    for transaction in transactions:
-        normalized = normalize_merchant(transaction.description)
-        if normalized in samples:
-            continue
-        samples[normalized] = {
-            "normalized_merchant": normalized,
-            "merchant": display_merchant(transaction.description),
-            "description": transaction.description,
-            "amount": str(transaction.amount),
-            "date": transaction.transaction_date.isoformat()
-            if transaction.transaction_date
-            else None,
-        }
-    return samples
+def _transaction_kind(transaction: Transaction) -> str:
+    if transaction.credit_amount and transaction.credit_amount > 0:
+        return "income"
+    if transaction.debit_amount and transaction.debit_amount > 0:
+        return "expense"
+    return "income" if transaction.amount > 0 else "expense"
+
+
+def _classification_categories(session: Session) -> dict[str, dict[str, str]]:
+    categories: dict[str, dict[str, str]] = {"income": {}, "expense": {}}
+    for default in DEFAULT_CATEGORIES:
+        categories[default["kind"]][default["name"].casefold()] = default["name"]
+    for category in session.scalars(select(Category)):
+        if category.kind in categories:
+            categories[category.kind][category.name.casefold()] = category.name
+    return categories
+
+
+def _resolve_category_name(
+    categories: dict[str, dict[str, str]], kind: str, name: str
+) -> str | None:
+    name_key = name.strip().casefold()
+    aliases = {
+        "restaurants": "dining",
+        "transport": "transportation",
+        "fees": "fees & charges",
+        "transfers": "transfers in" if kind == "income" else "transfers out",
+        "other": "other income" if kind == "income" else "other expenses",
+    }
+    return categories[kind].get(name_key) or categories[kind].get(aliases.get(name_key, ""))
 
 
 def _load_cached_classifications(
@@ -276,48 +408,35 @@ def _store_classification(
         prompt_version=prompt_version,
         raw_response=json.dumps(raw_response, ensure_ascii=True),
     )
-    session.add(classification)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(classification)
+            session.flush()
+    except IntegrityError:
+        existing = _load_cached_classifications(session, [normalized_merchant]).get(
+            normalized_merchant
+        )
+        if existing is None:
+            raise
+        return existing
     return classification
 
 
-def _apply_classification(
-    session: Session,
-    transaction: Transaction,
-    classification: AiMerchantClassification,
-) -> None:
-    mapping = session.scalars(
-        select(MerchantMapping).where(
-            MerchantMapping.normalized_name == classification.normalized_merchant
-        )
-    ).first()
-    if mapping is None:
-        mapping = MerchantMapping(
-            normalized_name=classification.normalized_merchant,
-            display_name=classification.merchant,
-        )
-        session.add(mapping)
-        session.flush()
-    category = _get_or_create_category(
-        session,
-        classification.category,
-        kind="income" if transaction.amount > Decimal("0") else "expense",
-    )
-    transaction.merchant_mapping_id = mapping.id
-    transaction.category_id = category.id
-    transaction.categorization_source = "ai"
-    transaction.categorization_confidence = classification.confidence
-
-
 def _get_or_create_category(session: Session, name: str, *, kind: str) -> Category:
-    category = session.scalars(
-        select(Category).where(Category.name == name, Category.kind == kind)
-    ).first()
+    matching_category = select(Category).where(Category.name == name, Category.kind == kind)
+    category = session.scalar(matching_category)
     if category is not None:
         return category
     category = Category(name=name, kind=kind)
-    session.add(category)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(category)
+            session.flush()
+    except IntegrityError:
+        existing = session.scalar(matching_category)
+        if existing is None:
+            raise
+        return existing
     return category
 
 
@@ -331,12 +450,15 @@ def _classification_items(response: dict[str, Any]) -> list[dict[str, Any]]:
 def _classification_result(
     row: AiMerchantClassification,
     *,
+    category: str,
+    kind: str,
+    transaction_ids: list[str],
     cached: bool,
 ) -> MerchantClassificationResult:
     return MerchantClassificationResult(
         normalized_merchant=row.normalized_merchant,
         merchant=row.merchant,
-        category=row.category,
+        category=category,
         subcategory=row.subcategory,
         confidence=row.confidence,
         ai_provider=row.ai_provider,
@@ -344,6 +466,8 @@ def _classification_result(
         ai_version=row.ai_version,
         prompt_version=row.prompt_version,
         cached=cached,
+        kind=kind,
+        transaction_ids=transaction_ids,
     )
 
 
@@ -362,6 +486,8 @@ def _confidence(value: object) -> Decimal:
     try:
         parsed = Decimal(str(value))
     except Exception:
+        return Decimal("0.5000")
+    if not parsed.is_finite():
         return Decimal("0.5000")
     return min(Decimal("1.0000"), max(Decimal("0.0000"), parsed)).quantize(Decimal("0.0001"))
 
