@@ -1,6 +1,7 @@
 from collections import Counter
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -20,6 +21,7 @@ from bank_analyzer_backend.models import (
 from bank_analyzer_backend.parser_adapters import GenericPdfParserAdapter
 from bank_analyzer_backend.statement_worker import CLAIM_TIMEOUT, process_next_statement
 from fastapi.testclient import TestClient
+from reportlab.pdfgen import canvas
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 from test_backend_extraction import synthetic_text_pdf
@@ -173,3 +175,60 @@ def test_worker_reclaims_an_interrupted_attempt(
         job = session.scalars(select(ProcessingJob)).one()
         assert (job.status, job.attempts, job.transaction_count) == ("completed", 2, 5)
         assert session.scalar(select(func.count(Transaction.id))) == 5
+
+
+def test_worker_imports_rappi_account_movements(
+    processing_sessions: sessionmaker[Session],
+) -> None:
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer)
+    pages = [
+        [
+            "Extracto de tu RappiCuenta",
+            "Saldo anterior $1,000.00",
+            "Saldo total +$2,699.75",
+            "Fecha Descripción Valor",
+            "30 Oct 2026 Depósito desde llave +$2,000.00",
+            "31 Oct 2026 Pago de tarjeta -$300.00",
+        ],
+        [
+            "01 Nov. 2026 Impuesto GMF (4X1000) -$0.25",
+            "RappiPay Compañía de Financiamiento S.A.",
+        ],
+    ]
+    for lines in pages:
+        for index, line in enumerate(lines):
+            pdf.drawString(40, 760 - 18 * index, line)
+        pdf.showPage()
+    pdf.save()
+
+    app = create_app(processing_sessions=processing_sessions)
+
+    def override_session() -> Generator[Session, None, None]:
+        with processing_sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = override_session
+    with TestClient(app) as client:
+        response = client.post(
+            "/uploads",
+            files={"files": ("statement.pdf", buffer.getvalue(), "application/pdf")},
+        )
+        response.raise_for_status()
+        entry = wait_for_uploads(client)["statement.pdf"]
+        assert (entry["job_status"], entry["transaction_count"]) == ("completed", 3)
+        details = client.get(f"/uploads/{entry['uploaded_file_id']}/details").json()
+        assert details["inspection"]["probable_bank_identifier"] == "RappiPay"
+        assert details["inspection"]["probable_currency"] == "COP"
+        assert details["reconciliation"]["verified"]
+        transactions = details["preview"]["transactions"]
+        assert [row["amount"] for row in transactions] == [
+            "2000.00",
+            "-300.00",
+            "-0.25",
+        ]
+        assert transactions[0]["credit"] == "2000.00"
+        assert transactions[1]["debit"] == "300.00"
+        assert transactions[2]["transaction_date"] == "2026-11-01"
+        assert transactions[2]["description"] == "Impuesto GMF (4X1000)"
+        assert transactions[2]["source_page"] == 2

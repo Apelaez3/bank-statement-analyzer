@@ -17,6 +17,8 @@ BANK_KEYWORDS = {
     "bbva": "BBVA",
     "scotiabank": "Scotiabank",
 }
+RAPPI_ACCOUNT_BANK = "RappiPay"
+RAPPI_ACCOUNT_HEADING = re.compile(r"^\s*Extracto de tu RappiCuenta\s*$", re.I | re.M)
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,8 @@ def detect_statement_period(text: str) -> str | None:
 
 
 def detect_bank_identifier(text: str) -> str | None:
+    if RAPPI_ACCOUNT_HEADING.search(text):
+        return RAPPI_ACCOUNT_BANK
     normalized = text.lower()
     for keyword, bank_name in BANK_KEYWORDS.items():
         if keyword in normalized:
@@ -103,6 +107,7 @@ def inspect_document(path: Path) -> DocumentInspection:
         )
 
     combined_text = "\n".join(page.text for page in pages)
+    bank_identifier = detect_bank_identifier(combined_text)
     text_pages = [page for page in pages if page.text]
     page_count = len(pages)
     ocr_likely_required = len(text_pages) < page_count
@@ -117,8 +122,10 @@ def inspect_document(path: Path) -> DocumentInspection:
         ocr_likely_required=ocr_likely_required,
         ocr_available=ocr_available,
         probable_statement_period=detect_statement_period(combined_text),
-        probable_currency=detect_currency(combined_text),
-        probable_bank_identifier=detect_bank_identifier(combined_text),
+        probable_currency="COP"
+        if bank_identifier == RAPPI_ACCOUNT_BANK
+        else detect_currency(combined_text),
+        probable_bank_identifier=bank_identifier,
         extraction_confidence=round(extraction_confidence, 4),
         pages=pages,
     )

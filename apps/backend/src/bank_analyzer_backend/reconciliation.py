@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
-from bank_analyzer_backend.document_analysis import DocumentInspection
+from bank_analyzer_backend.document_analysis import RAPPI_ACCOUNT_BANK, DocumentInspection
 from bank_analyzer_backend.transaction_parsing import ParsedTransaction, normalize_amount
 
 BALANCE_PATTERNS = {
@@ -10,6 +10,14 @@ BALANCE_PATTERNS = {
     "closing_balance": re.compile(r"\bclosing\s+balance\b\s*(?P<amount>[-($]?\s*[\d.,]+\)?)", re.I),
     "total_debit": re.compile(r"\btotal\s+debits?\b\s*(?P<amount>[-($]?\s*[\d.,]+\)?)", re.I),
     "total_credit": re.compile(r"\btotal\s+credits?\b\s*(?P<amount>[-($]?\s*[\d.,]+\)?)", re.I),
+}
+RAPPI_BALANCE_PATTERNS = {
+    "opening_balance": re.compile(
+        r"^\s*Saldo anterior\s+(?P<amount>[+-]?\$\s*[\d.,]+)", re.I | re.M
+    ),
+    "closing_balance": re.compile(
+        r"^\s*Saldo (?:final|total)\s+(?P<amount>[+-]?\$\s*[\d.,]+)", re.I | re.M
+    ),
 }
 
 
@@ -42,8 +50,11 @@ class ReconciliationSummary:
 
 def extract_statement_amounts(inspection: DocumentInspection) -> dict[str, Decimal | None]:
     text = "\n".join(page.text for page in inspection.pages)
+    patterns = BALANCE_PATTERNS
+    if inspection.probable_bank_identifier == RAPPI_ACCOUNT_BANK:
+        patterns = {**patterns, **RAPPI_BALANCE_PATTERNS}
     values: dict[str, Decimal | None] = {}
-    for key, pattern in BALANCE_PATTERNS.items():
+    for key, pattern in patterns.items():
         match = pattern.search(text)
         values[key] = normalize_amount(match.group("amount")) if match else None
     return values

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
-from bank_analyzer_backend.document_analysis import DocumentInspection
+from bank_analyzer_backend.document_analysis import RAPPI_ACCOUNT_BANK, DocumentInspection
 
 DATE_TOKEN = r"(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"
 DATE_PREFIX = re.compile(
@@ -18,6 +18,26 @@ AMOUNT_PATTERN = re.compile(
 REFERENCE_PATTERN = re.compile(r"\b(?:REF|REFERENCE|AUTH|ID)[:#\s]+(?P<ref>[A-Z0-9-]+)\b", re.I)
 TRAILING_REFERENCE_PATTERN = re.compile(r"^(?P<description>.*?)(?P<ref>[A-Z]\d{4,})$")
 CURRENCY_PATTERN = re.compile(r"\b(?P<currency>COP|USD|EUR)\b|US\$|€|\$", re.I)
+RAPPI_MONTHS = {
+    "ene": 1,
+    "feb": 2,
+    "mar": 3,
+    "abr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "ago": 8,
+    "sep": 9,
+    "sept": 9,
+    "oct": 10,
+    "nov": 11,
+    "dic": 12,
+}
+RAPPI_ROW = re.compile(
+    r"(?P<day>\d{1,2})\s+(?P<month>[a-z]{3,4})\.?\s+(?P<year>\d{4})\s+"
+    r"(?P<description>.+?)\s+(?P<amount>[+-]\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -312,12 +332,54 @@ def parse_transaction_line(page_number: int, raw_line: str) -> ParsedTransaction
     )
 
 
+def parse_rappi_rows(inspection: DocumentInspection) -> list[ParsedTransaction]:
+    transactions: list[ParsedTransaction] = []
+    for page in inspection.pages:
+        for raw in page.text.splitlines():
+            line = " ".join(raw.split())
+            match = RAPPI_ROW.fullmatch(line)
+            if match is None:
+                continue
+            month = RAPPI_MONTHS.get(match["month"].lower())
+            amount = normalize_amount(match["amount"])
+            if month is None or amount is None:
+                continue
+            try:
+                transaction_date = date(int(match["year"]), month, int(match["day"]))
+            except ValueError:
+                continue
+            transactions.append(
+                ParsedTransaction(
+                    transaction_date=transaction_date,
+                    posting_date=None,
+                    description=match["description"],
+                    debit=-amount if amount < 0 else None,
+                    credit=amount if amount > 0 else None,
+                    amount=amount,
+                    running_balance=None,
+                    reference=None,
+                    currency="COP",
+                    source_page=page.page_number,
+                    confidence=0.9,
+                    raw_line=line,
+                    duplicate_candidate=False,
+                    pending=False,
+                    reversed=False,
+                    requires_review=False,
+                )
+            )
+    return transactions
+
+
 def parse_transactions(inspection: DocumentInspection) -> list[ParsedTransaction]:
-    transactions = [
-        parsed
-        for page_number, line in iter_transaction_lines(inspection)
-        if (parsed := parse_transaction_line(page_number, line)) is not None
-    ]
+    if inspection.probable_bank_identifier == RAPPI_ACCOUNT_BANK:
+        transactions = parse_rappi_rows(inspection)
+    else:
+        transactions = [
+            parsed
+            for page_number, line in iter_transaction_lines(inspection)
+            if (parsed := parse_transaction_line(page_number, line)) is not None
+        ]
     seen: set[tuple[date | None, str, Decimal | None]] = set()
     flagged: list[ParsedTransaction] = []
     for transaction in transactions:
